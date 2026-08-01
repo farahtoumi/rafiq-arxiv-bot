@@ -1,0 +1,20 @@
+# Une requête de recherche arXiv par ligne (syntaxe API arXiv, ex: "all:mot clé").
+# Ces requêtes sont utilisées par scripts/ingest.py pour peupler Qdrant.
+# Modifie/ajoute des lignes selon les sujets de veille qui t'intéressent.
+
+retrieval augmented generation
+large language models survey
+multilingual NLP embeddings
+vector database semantic search
+conversational AI agents
+question answering transformer
+prompt engineering techniques
+vision language models
+LLM fine-tuning efficient
+reinforcement learning from human feedback
+knowledge graph reasoning
+speech recognition multilingual
+arabic natural language processing
+AI agents tool use
+model quantization efficient inference
+chatbot dialogue systems
