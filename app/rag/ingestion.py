@@ -27,7 +27,12 @@ logger = get_logger(__name__)
 
 
 def get_qdrant_client() -> QdrantClient:
-    return QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key or None)
+    # timeout=120 : le tier gratuit de Qdrant Cloud + une connexion lente peuvent
+    # rendre un upsert de mots lots (40+ points avec vecteurs) plus long que le
+    # timeout par défaut (5s). 120s laisse une large marge.
+    return QdrantClient(
+        url=settings.qdrant_url, api_key=settings.qdrant_api_key or None, timeout=120
+    )
 
 
 def ensure_collection(client: QdrantClient) -> None:
@@ -52,7 +57,11 @@ def fetch_arxiv_papers(query: str, max_results: int = 15) -> list[dict]:
     search = arxiv.Search(
         query=query,
         max_results=max_results,
-        sort_by=arxiv.SortCriterion.SubmittedDate,
+        # Relevance (et non SubmittedDate) : on veut les papiers les plus proches
+        # thématiquement de la requête, pas juste les plus récents à la contenir
+        # vaguement. Trier par date ramenait des papiers récents hors-sujet
+        # (ex: "efficient" matché dans un contexte totalement différent).
+        sort_by=arxiv.SortCriterion.Relevance,
     )
     papers = []
     client = arxiv.Client()
@@ -108,9 +117,15 @@ def build_points(papers: list[dict]) -> list[PointStruct]:
     points = []
     for vector, meta in zip(vectors, chunk_metadata):
         paper = meta["paper"]
+        # ID déterministe (dérivé de l'ID arXiv + index du chunk) : un même papier
+        # retrouvé via plusieurs requêtes de veille écrase le même point au lieu
+        # de créer un doublon dans Qdrant.
+        deterministic_id = str(
+            uuid.uuid5(uuid.NAMESPACE_URL, f"{paper['id']}-{meta['chunk_index']}")
+        )
         points.append(
             PointStruct(
-                id=str(uuid.uuid4()),
+                id=deterministic_id,
                 vector=vector,
                 payload={
                     "text": meta["chunk_text"],
@@ -126,12 +141,24 @@ def build_points(papers: list[dict]) -> list[PointStruct]:
     return points
 
 
-def index_points(client: QdrantClient, points: list[PointStruct]) -> None:
+def index_points(client: QdrantClient, points: list[PointStruct], batch_size: int = 10) -> None:
+    """
+    Envoie les points à Qdrant par petits lots plutôt qu'en un seul upsert.
+    Sur une connexion lente, un seul gros envoi (40+ points avec leurs vecteurs)
+    peut dépasser le timeout ; des lots de 10 réduisent fortement ce risque et
+    permettent de voir la progression dans les logs.
+    """
     if not points:
         logger.warning("Aucun point à indexer.")
         return
-    client.upsert(collection_name=settings.qdrant_collection_name, points=points)
-    logger.info(f"{len(points)} points indexés dans Qdrant.")
+
+    total = len(points)
+    for start in range(0, total, batch_size):
+        batch = points[start : start + batch_size]
+        client.upsert(collection_name=settings.qdrant_collection_name, points=batch)
+        logger.info(f"  -> lot {start // batch_size + 1} : {len(batch)} points indexés")
+
+    logger.info(f"{total} points indexés dans Qdrant (au total).")
 
 
 def run_ingestion(queries: list[str], max_results_per_query: int = 15) -> None:
@@ -139,12 +166,27 @@ def run_ingestion(queries: list[str], max_results_per_query: int = 15) -> None:
     client = get_qdrant_client()
     ensure_collection(client)
 
+    failed_queries = []
     for query in queries:
-        papers = fetch_arxiv_papers(query, max_results=max_results_per_query)
-        if not papers:
-            logger.warning(f"Aucun résultat pour la requête '{query}', on passe à la suivante.")
-            continue
-        points = build_points(papers)
-        index_points(client, points)
+        try:
+            papers = fetch_arxiv_papers(query, max_results=max_results_per_query)
+            if not papers:
+                logger.warning(f"Aucun résultat pour la requête '{query}', on passe à la suivante.")
+                continue
+            points = build_points(papers)
+            index_points(client, points)
+        except Exception:
+            # Une requête qui échoue (timeout réseau, etc.) ne doit pas faire
+            # perdre le travail déjà fait sur les requêtes précédentes : on logue
+            # l'échec, on continue, et on relance ensuite juste les requêtes en échec.
+            logger.exception(f"Échec de l'ingestion pour la requête '{query}', on continue.")
+            failed_queries.append(query)
 
-    logger.info("Ingestion terminée.")
+    if failed_queries:
+        logger.warning(
+            f"Ingestion terminée avec {len(failed_queries)} requête(s) en échec : "
+            f"{failed_queries}. Relance le script (les requêtes réussies ne seront "
+            f"pas dupliquées grâce aux IDs déterministes) pour réessayer."
+        )
+    else:
+        logger.info("Ingestion terminée.")

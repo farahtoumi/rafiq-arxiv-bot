@@ -4,16 +4,11 @@ papiers arXiv récents sur des sujets liés au RAG / LLM / NLP multilingue.
 
 Usage :
     python -m scripts.ingest
-
-Pour ajouter/modifier les sujets de veille, édite la liste QUERIES ci-dessous ou
-le fichier data/arxiv_queries.txt (une requête par ligne).
 """
 
 import sys
 from pathlib import Path
 
-# Permet d'exécuter ce script directement (python scripts/ingest.py) en plus de
-# python -m scripts.ingest, en ajoutant la racine du projet au PYTHONPATH.
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from app.rag.ingestion import run_ingestion

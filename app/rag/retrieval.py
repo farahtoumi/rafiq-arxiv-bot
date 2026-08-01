@@ -23,11 +23,18 @@ class RetrievedChunk:
     score: float
 
 
-def retrieve(query: str, top_k: int | None = None) -> list[RetrievedChunk]:
+def retrieve(
+    query: str, top_k: int | None = None, min_score: float = 0.35
+) -> list[RetrievedChunk]:
     """
     Vectorise la question et interroge Qdrant pour récupérer les chunks les plus
     proches sémantiquement. Retourne une liste vide (et non une exception) en cas
     de problème réseau, pour laisser l'appelant décider comment réagir proprement.
+
+    min_score : seuil de similarité cosinus en dessous duquel un chunk est considéré
+    comme du bruit (non pertinent) et écarté, plutôt que d'être envoyé au LLM comme
+    contexte trompeur. 0.35 est un point de départ raisonnable pour ce modèle
+    d'embeddings ; à ajuster avec scripts/debug_retrieval.py selon tes observations.
     """
     top_k = top_k or settings.top_k
     client = get_qdrant_client()
@@ -44,7 +51,11 @@ def retrieve(query: str, top_k: int | None = None) -> list[RetrievedChunk]:
         return []
 
     chunks = []
+    discarded = 0
     for point in results:
+        if point.score < min_score:
+            discarded += 1
+            continue
         payload = point.payload or {}
         chunks.append(
             RetrievedChunk(
@@ -56,7 +67,10 @@ def retrieve(query: str, top_k: int | None = None) -> list[RetrievedChunk]:
                 score=point.score,
             )
         )
-    logger.info(f"{len(chunks)} chunks récupérés pour la requête : '{query}'")
+    logger.info(
+        f"{len(chunks)} chunks retenus (score >= {min_score}), "
+        f"{discarded} écartés comme non pertinents, pour la requête : '{query}'"
+    )
     return chunks
 
 
