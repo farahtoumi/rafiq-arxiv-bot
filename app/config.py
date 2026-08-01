@@ -56,12 +56,8 @@ class Settings:
         default_factory=lambda: os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")
     )
 
-    # Embeddings
-    embedding_model: str = field(
-        default_factory=lambda: os.getenv(
-            "EMBEDDING_MODEL", "paraphrase-multilingual-MiniLM-L12-v2"
-        )
-    )
+    # Embeddings (API Jina, pas de modèle local -> empreinte mémoire minimale)
+    jina_api_key: str = field(default_factory=lambda: _require("JINA_API_KEY"))
 
     # RAG
     top_k: int = field(default_factory=lambda: int(os.getenv("TOP_K", "4")))

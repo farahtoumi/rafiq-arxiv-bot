@@ -1,58 +1,82 @@
 """
-Wrapper autour de fastembed (au lieu de sentence-transformers/PyTorch).
+Wrapper autour de l'API d'embeddings Jina AI (https://jina.ai/embeddings).
 
-Pourquoi ce changement ?
-- sentence-transformers embarque PyTorch, très gourmand en RAM (300-500 Mo rien
-  que pour l'import), ce qui dépassait la limite du free tier Render (512 Mo)
-  et empêchait le serveur de démarrer dans les temps.
-- fastembed utilise ONNX Runtime : même résultat (embeddings multilingues),
-  empreinte mémoire bien plus légère, démarrage plus rapide. Idéal pour un
-  déploiement gratuit.
+Pourquoi ce changement (encore) ?
+- sentence-transformers (PyTorch) : trop lourd en RAM, crashait au démarrage sur
+  le free tier Render (512 Mo).
+- fastembed (ONNX) : plus léger, mais encore trop pour tenir de façon stable aux
+  côtés de FastAPI + python-telegram-bot sur 512 Mo -> crash en boucle observé
+  en production (process tué, redémarré, jamais de réponse envoyée à temps).
+- Solution retenue : externaliser complètement l'embedding via un appel HTTP à
+  l'API Jina AI. Aucun modèle n'est chargé en mémoire dans le process web ->
+  empreinte mémoire du service quasi nulle pour cette partie du pipeline.
+  Contrepartie : dépendance réseau supplémentaire (déjà le cas pour le LLM et
+  Qdrant Cloud, donc cohérent avec le reste de l'architecture) et clé API à gérer.
 
-Modèle choisi : sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
-- C'est exactement le même modèle que la version initiale du projet (celle basée
-  sur sentence-transformers), mais exécuté ici via le runtime ONNX de fastembed
-  au lieu de PyTorch -> mêmes embeddings, mêmes performances de retrieval,
-  empreinte mémoire nettement plus légère.
-- Multilingue (arabe/français/anglais), dimension 384.
-- Contrairement aux modèles E5, ce modèle n'a pas besoin de préfixe "query:"/
-  "passage:" différencié : on utilise la méthode générique `embed()`.
+Modèle utilisé : jina-embeddings-v3
+- Multilingue (89 langues, dont arabe/français/anglais).
+- Supporte le "Matryoshka Representation Learning" : on peut tronquer la
+  dimension de sortie sans perte de qualité significative. On utilise 512
+  (bon compromis stockage Qdrant / qualité, largement suffisant pour ce projet).
+- Paramètre "task" : jina-embeddings-v3 utilise des adaptateurs différents selon
+  qu'on encode une question (retrieval.query) ou un document (retrieval.passage),
+  ce qui améliore la qualité du retrieval par rapport à un encodage neutre.
 
-⚠️ Changer de modèle d'embeddings change l'espace vectoriel : les anciens vecteurs
-indexés dans Qdrant (avec l'ancien modèle) ne sont plus comparables aux nouveaux.
-Il faut relancer une ingestion complète (scripts/ingest.py) après ce changement.
+⚠️ Changer de modèle d'embeddings change l'espace vectoriel : il faut relancer
+une ingestion complète (scripts/ingest.py) après ce changement.
 """
 
-from functools import lru_cache
-from fastembed import TextEmbedding
+import httpx
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
+from app.config import settings
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-EMBEDDING_DIM = 384  # dimension de sortie de ce modèle
+JINA_API_URL = "https://api.jina.ai/v1/embeddings"
+MODEL_NAME = "jina-embeddings-v3"
+EMBEDDING_DIM = 512  # dimension choisie via troncature Matryoshka (défaut du modèle : 1024)
 
 
-@lru_cache(maxsize=1)
-def get_embedder() -> TextEmbedding:
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=1, max=8),
+    retry=retry_if_exception_type((httpx.HTTPError, httpx.TimeoutException)),
+    reraise=True,
+)
+def _call_jina_api(texts: list[str], task: str) -> list[list[float]]:
     """
-    Charge le modèle une seule fois (lru_cache). fastembed télécharge le modèle
-    ONNX au premier appel (mis en cache localement ensuite).
+    Appelle l'API Jina pour encoder une liste de textes.
+    task = "retrieval.query" pour une question, "retrieval.passage" pour un document.
     """
-    logger.info(f"Chargement du modèle d'embeddings (fastembed) : {MODEL_NAME}")
-    return TextEmbedding(model_name=MODEL_NAME)
+    response = httpx.post(
+        JINA_API_URL,
+        headers={
+            "Authorization": f"Bearer {settings.jina_api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": MODEL_NAME,
+            "task": task,
+            "dimensions": EMBEDDING_DIM,
+            "normalized": True,  # nécessaire pour une similarité cosinus correcte
+            "input": texts,
+        },
+        timeout=30.0,
+    )
+    response.raise_for_status()
+    data = response.json()
+    # Les résultats reviennent dans le même ordre que les textes envoyés
+    return [item["embedding"] for item in data["data"]]
 
 
 def embed_text(text: str) -> list[float]:
-    """Encode un texte unique (question utilisateur)."""
-    model = get_embedder()
-    vector = list(model.embed([text]))[0]
-    return vector.tolist()
+    """Encode une question utilisateur."""
+    vectors = _call_jina_api([text], task="retrieval.query")
+    return vectors[0]
 
 
 def embed_batch(texts: list[str]) -> list[list[float]]:
-    """Encode une liste de textes (chunks de documents) en une seule passe."""
-    model = get_embedder()
-    vectors = list(model.embed(texts))
-    return [v.tolist() for v in vectors]
+    """Encode une liste de textes (chunks de documents) en un seul appel API."""
+    return _call_jina_api(texts, task="retrieval.passage")
