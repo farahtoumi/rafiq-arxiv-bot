@@ -181,9 +181,8 @@ curl "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 > **Toi :** What are the main challenges of retrieval augmented generation?
 > **Bot :** [réponse sourcée citant les papiers arXiv pertinents avec titres et liens]
 
-## 📸 Démo
 
-*(captures d'écran à ajouter ici)*
+
 
 ## 🔮 Améliorations possibles
 
@@ -199,4 +198,4 @@ MIT — libre d'utilisation et d'adaptation.
 
 ---
 
-Projet réalisé par [Ton Nom] — Master Recherche en Intelligence Artificielle, ISITCOM, Tunisie.
+Projet réalisé par Toumi Farah — Master Recherche en Intelligence Artificielle, ISITCOM, Tunisie.
