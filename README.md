@@ -1,201 +1,208 @@
-# 🤖 Rafiq-ArXiv-Bot
+# Rafiq-ArXiv-Bot
 
-Bot Telegram de veille scientifique en Intelligence Artificielle, basé sur une architecture **RAG (Retrieval-Augmented Generation)**. Le bot répond aux questions des utilisateurs (arabe, français, anglais) en s'appuyant sur une base vectorielle de résumés d'articles arXiv, et cite systématiquement ses sources.
+**A multilingual RAG assistant for AI research monitoring, delivered as a Telegram bot.**
 
-> Ce projet réutilise et adapte l'architecture RAG de mon projet [Rafiq-AI](#) (Qdrant + embeddings multilingues + LLM), appliquée ici à un cas d'usage concret : un assistant conversationnel accessible via Telegram.
+Rafiq-ArXiv-Bot answers questions about recent AI research in **Arabic, French and English**. It retrieves relevant arXiv abstracts from a Qdrant vector database and generates answers that **always cite their sources** (paper titles and links). When nothing relevant is found, it says so instead of inventing an answer.
 
-## 🎯 Fonctionnalités
+> This project reuses and adapts the RAG architecture of my earlier project Rafiq-AI (Qdrant + multilingual embeddings + LLM), which won 3rd place in an international AI competition. Here it is applied to a concrete use case: a research assistant available on Telegram.
 
-- 💬 Compréhension multilingue (arabe / français / anglais) via des embeddings multilingues
-- 🔍 Recherche vectorielle sémantique dans une base de résumés d'articles arXiv (Qdrant)
-- 🧠 Génération de réponses sourcées via LLM (OpenRouter/Qwen par défaut, Anthropic Claude en option)
-- 🗂️ Mémoire de conversation par utilisateur (historique des derniers échanges)
-- 🛡️ Gestion d'erreurs robuste : retries automatiques sur les appels API, jamais de réponse vide, jamais de crash silencieux
-- 🚀 Déploiement via webhook FastAPI, compatible hébergement gratuit (Render / Railway)
+<!-- Add a screenshot of a real conversation here, e.g. docs/demo.png -->
 
-## 🏗️ Architecture
+---
+
+## Key features
+
+- **Multilingual retrieval** (Arabic / French / English) with `jina-embeddings-v3`, using separate query and passage encodings (`retrieval.query` / `retrieval.passage`)
+- **Semantic search** over arXiv abstracts in Qdrant (cosine similarity, top-k = 4 by default)
+- **Relevance threshold against hallucinations**: retrieved chunks with a cosine score below **0.35** are discarded, so weakly related text is never sent to the LLM as misleading context
+- **Grounded, sourced answers**: the system prompt restricts the LLM to the retrieved context, requires citing paper titles, and asks it to say "I don't know" when the context is insufficient
+- **Switchable LLM provider** through one environment variable: OpenRouter (Qwen 2.5 72B Instruct, default) or Anthropic Claude
+- **Per-user conversation memory** (last 4 exchanges by default)
+- **Robust error handling**: automatic retries with exponential backoff on embedding and LLM calls, no unhandled exceptions reaching the user
+- **Idempotent ingestion**: deterministic point IDs (UUID5 from arXiv ID + chunk index) prevent duplicates when a paper matches several queries; batched upserts avoid timeouts
+- **Webhook deployment** with FastAPI, running within the 512 MB RAM limit of Render's free tier
+
+## Architecture
 
 ```
-                    ┌─────────────────┐
-   Utilisateur ───▶ │   Telegram API   │
+                    ┌──────────────────┐
+     User ────────▶ │   Telegram API   │
                     └────────┬─────────┘
                              │ webhook (HTTPS POST)
                              ▼
-                    ┌─────────────────┐
-                    │  FastAPI (main.py) │
+                    ┌──────────────────┐
+                    │ FastAPI (main.py)│
                     └────────┬─────────┘
                              ▼
-                    ┌─────────────────────┐
-                    │  telegram_bot.py     │  (orchestration)
-                    └──────┬───────┬──────┘
-                           │       │
-              1. retrieval │       │ 3. génération
-                           ▼       ▼
-              ┌─────────────┐   ┌──────────────────┐
-              │   Qdrant     │   │  OpenRouter/Qwen  │
-              │ (vecteurs)   │   │  ou Anthropic API │
-              └──────┬──────┘   └──────────────────┘
-                     ▲
-                     │ 2. embeddings de la question
-                     │    (sentence-transformers)
+                    ┌──────────────────────┐
+                    │   telegram_bot.py    │  (RAG orchestration)
+                    └──────┬────────┬──────┘
+                           │        │
+              1. retrieval │        │ 3. generation
+                           ▼        ▼
+              ┌─────────────┐   ┌───────────────────┐
+              │   Qdrant    │   │ OpenRouter / Qwen │
+              │  (vectors)  │   │  or Anthropic API │
+              └──────▲──────┘   └───────────────────┘
+                     │ 2. query embedding (Jina API)
                      │
-        ┌────────────┴────────────┐
+        ┌────────────┴──────────────┐
         │   scripts/ingest.py       │
-        │   (ingestion offline)     │
-        │  arXiv API ─▶ chunks      │
-        │  ─▶ embeddings ─▶ Qdrant  │
+        │   (offline ingestion)     │
+        │ arXiv API ─▶ chunks       │
+        │ ─▶ embeddings ─▶ Qdrant   │
         └───────────────────────────┘
 ```
 
-**Pipeline RAG en 3 étapes (par message utilisateur) :**
-1. **Retrieval** — la question est vectorisée puis comparée aux vecteurs indexés dans Qdrant (similarité cosinus) pour récupérer les extraits d'articles les plus pertinents.
-2. **Augmentation** — les extraits récupérés + l'historique de conversation sont injectés dans le prompt.
-3. **Génération** — le LLM génère une réponse sourcée à partir de ce contexte enrichi.
+**RAG pipeline, for each user message:**
+1. **Retrieval**: the question is embedded and compared with the indexed vectors in Qdrant. Chunks scoring below the 0.35 threshold are discarded.
+2. **Augmentation**: the remaining chunks (with title, authors, date and link) and the recent conversation history are injected into the prompt.
+3. **Generation**: the LLM answers from this context only, citing the papers used, in the language of the question.
 
-## 🛠️ Stack technique
+## Design choice: fitting in 512 MB of RAM
 
-| Composant | Choix | Pourquoi |
+The embedding layer went through three iterations, documented in the commit history:
+
+1. **sentence-transformers** (PyTorch, local model): too heavy, crashed at startup on Render's free tier (512 MB).
+2. **fastembed** (ONNX, local model): lighter, but still unstable next to FastAPI and python-telegram-bot, with the process repeatedly killed and restarted.
+3. **Jina AI embeddings API** (current): no model is loaded in the web process, so memory use for this part of the pipeline is close to zero. The trade-off is one more network dependency and API key, consistent with the already-hosted LLM and Qdrant Cloud.
+
+`jina-embeddings-v3` supports Matryoshka representations, so the output is truncated to **512 dimensions** (default 1024) to reduce storage with little loss in quality.
+
+## Tech stack
+
+| Component | Choice | Why |
 |---|---|---|
-| Backend | FastAPI | Léger, async, standard pour un webhook |
-| Bot | python-telegram-bot v21 | Librairie de référence, bien maintenue |
-| Vector DB | Qdrant (Cloud free tier) | Déjà utilisé dans mes projets précédents, API simple |
-| Embeddings | `sentence-transformers` (paraphrase-multilingual-MiniLM-L12-v2) | Multilingue (ar/fr/en), léger, tourne en CPU |
-| LLM | OpenRouter (Qwen 2.5 72B) — switchable vers Anthropic Claude | Coût maîtrisé, cohérent avec mon stack existant |
-| Source de données | API arXiv | Gratuite, pas de scraping, données structurées |
-| Déploiement | Render / Railway (free tier) | Gratuit, simple, HTTPS automatique |
+| Backend | FastAPI | Lightweight, async, standard for webhooks |
+| Bot | python-telegram-bot v21 | Reference library, well maintained |
+| Vector DB | Qdrant Cloud (free tier) | Simple API, cosine similarity, payload metadata |
+| Embeddings | Jina AI `jina-embeddings-v3` (API, 512-d) | Multilingual (89 languages), task-specific adapters, no local model in RAM |
+| LLM | OpenRouter (Qwen 2.5 72B Instruct), switchable to Anthropic Claude | Controlled cost, easy model comparison |
+| Retries | tenacity | Exponential backoff on network errors |
+| Data source | arXiv API (`arxiv` package) | Free, structured, sorted by relevance |
+| Deployment | Render / Railway (free tier) | Free, automatic HTTPS |
 
-## 📁 Structure du projet
+## Project structure
 
 ```
 rafiq-arxiv-bot/
 ├── app/
-│   ├── main.py              # App FastAPI + endpoint webhook
-│   ├── telegram_bot.py      # Handlers Telegram + orchestration RAG
-│   ├── config.py            # Configuration centralisée (variables d'env)
+│   ├── main.py              # FastAPI app: /webhook/{secret_path} + /health
+│   ├── telegram_bot.py      # Telegram handlers + RAG orchestration
+│   ├── config.py            # Centralized configuration, fails fast on missing variables
 │   ├── rag/
-│   │   ├── embeddings.py    # Wrapper sentence-transformers
-│   │   ├── ingestion.py     # Pipeline arXiv -> chunks -> Qdrant
-│   │   ├── retrieval.py     # Recherche vectorielle
-│   │   └── generation.py    # Appel LLM (OpenRouter/Anthropic)
+│   │   ├── embeddings.py    # Jina embeddings API wrapper (with retries)
+│   │   ├── ingestion.py     # arXiv -> chunks -> embeddings -> Qdrant
+│   │   ├── retrieval.py     # Vector search + relevance threshold
+│   │   └── generation.py    # Prompt building + LLM calls (OpenRouter / Anthropic)
 │   └── utils/
-│       ├── memory.py        # Mémoire de conversation par utilisateur
-│       └── logger.py        # Logging centralisé
+│       ├── memory.py        # Per-user conversation memory
+│       └── logger.py        # Centralized logging
 ├── scripts/
-│   └── ingest.py            # Script standalone pour peupler Qdrant
+│   ├── ingest.py            # Standalone script to populate Qdrant
+│   └── debug_retrieval.py   # Inspect retrieval scores to tune the threshold
 ├── data/
-│   └── arxiv_queries.txt    # Sujets de veille (une requête arXiv par ligne)
+│   └── arxiv_queries.txt    # Monitoring topics (one arXiv query per line)
 ├── requirements.txt
+├── runtime.txt
 ├── .env.example
 └── README.md
 ```
 
-## 🚀 Installation locale
+## Getting started
 
-### 1. Prérequis
-- Python 3.11+
-- Un compte [Qdrant Cloud](https://cloud.qdrant.io) (free tier, aucune carte bancaire requise)
-- Un compte [OpenRouter](https://openrouter.ai) (quelques dollars de crédit gratuit à l'inscription) ou une clé [Anthropic API](https://console.anthropic.com)
-- Un bot Telegram créé via [@BotFather](#créer-le-bot-telegram)
+### 1. Requirements
+- Python 3.11
+- A [Qdrant Cloud](https://cloud.qdrant.io) cluster (free tier)
+- A [Jina AI](https://jina.ai/embeddings) API key
+- An [OpenRouter](https://openrouter.ai) key, or an [Anthropic API](https://console.anthropic.com) key
+- A Telegram bot token from [@BotFather](https://t.me/BotFather)
 
-### 2. Cloner et installer les dépendances
+### 2. Install
 
 ```bash
-git clone https://github.com/<ton-username>/rafiq-arxiv-bot.git
+git clone https://github.com/farahtoumi/rafiq-arxiv-bot.git
 cd rafiq-arxiv-bot
 python3 -m venv venv
-source venv/bin/activate  # Windows : venv\Scripts\activate
+source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 3. Configurer les variables d'environnement
+### 3. Configure
 
 ```bash
 cp .env.example .env
 ```
 
-Remplis `.env` avec tes propres clés (voir chaque section ci-dessous pour savoir où les récupérer).
+Fill in `.env` with your own keys. **Never commit `.env`**: it is listed in `.gitignore`.
 
-### 4. Peupler la base de connaissances Qdrant
+### 4. Build the knowledge base
 
 ```bash
 python -m scripts.ingest
 ```
 
-Ce script va chercher ~15 papiers arXiv récents pour chaque requête définie dans `data/arxiv_queries.txt`, les découper en chunks, les vectoriser et les indexer dans Qdrant. Prend 2-5 minutes selon le nombre de requêtes.
+This fetches up to 15 arXiv papers (sorted by relevance) for each query in `data/arxiv_queries.txt`, splits title + abstract into chunks of 800 characters with a 100-character overlap, embeds them and indexes them in Qdrant. Failed queries are logged and can be re-run without creating duplicates.
 
-### 5. Lancer le serveur en local (pour tester)
+To inspect the top-10 retrieval scores for a question and tune the threshold:
+
+```bash
+python -m scripts.debug_retrieval "What are the main challenges of retrieval-augmented generation?"
+```
+
+### 5. Run locally
 
 ```bash
 uvicorn app.main:app --reload --port 8000
 ```
 
-Pour tester le webhook en local sans déployer, utilise [ngrok](https://ngrok.com) :
-```bash
-ngrok http 8000
-```
-Puis configure le webhook Telegram avec l'URL ngrok (voir section webhook ci-dessous).
+To test the webhook locally, expose the server with [ngrok](https://ngrok.com) (`ngrok http 8000`) and set the Telegram webhook to the ngrok URL.
 
-## 🤖 Créer le bot Telegram
+## Deployment (Render)
 
-1. Ouvre Telegram et cherche **@BotFather**
-2. Envoie `/newbot`, choisis un nom et un username (doit finir par `bot`, ex: `rafiq_arxiv_bot`)
-3. BotFather te donne un **token** (format `123456789:AAExemple...`) → mets-le dans `TELEGRAM_BOT_TOKEN` dans `.env`
-4. (Optionnel) `/setdescription` et `/setuserpic` pour personnaliser le bot
-
-## 🌐 Déploiement (Render — gratuit)
-
-1. Pousse ton projet sur GitHub
-2. Sur [render.com](https://render.com), crée un nouveau **Web Service**, connecte ton repo
-3. Configuration :
-   - **Build command** : `pip install -r requirements.txt`
-   - **Start command** : `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-4. Ajoute toutes les variables de `.env` dans l'onglet **Environment** de Render
-5. Une fois déployé, note l'URL publique (ex: `https://rafiq-arxiv-bot.onrender.com`)
-6. Mets à jour `PUBLIC_BASE_URL` dans les variables d'environnement Render avec cette URL, puis redéploie
-
-> 💡 Railway fonctionne de façon quasi identique (build/start command équivalents), si tu préfères cette plateforme.
-
-### Configurer le webhook Telegram
-
-Une fois déployé, exécute cette commande (remplace les valeurs) pour dire à Telegram où envoyer les messages :
+1. Create a **Web Service** on [render.com](https://render.com) connected to this repository.
+2. Build command: `pip install -r requirements.txt`
+3. Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+4. Add the variables from `.env` in the **Environment** tab, including `PUBLIC_BASE_URL` (your Render URL), then redeploy.
+5. Register the webhook:
 
 ```bash
-curl -F "url=https://rafiq-arxiv-bot.onrender.com/webhook/<WEBHOOK_SECRET_PATH>" \
+curl -F "url=https://YOUR-APP.onrender.com/webhook/<WEBHOOK_SECRET_PATH>" \
      "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook"
 ```
 
-Vérifie que le webhook est bien configuré :
-```bash
-curl "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
-```
+> On Render's free tier, the service sleeps after 15 minutes of inactivity and takes 30 to 60 seconds to wake up on the first message.
 
-> ⚠️ Note sur le free tier Render : le service se met en veille après 15 min d'inactivité et met ~30-60s à se réveiller au premier message. Pour une démo en entretien, envoie un message "test" quelques minutes avant pour réveiller le service.
+## Usage
 
-## 💬 Utilisation
+- `/start` or `/help`: welcome message
+- `/reset`: clear the conversation history
+- Any text message: the bot searches its arXiv knowledge base and answers with sources
 
-- `/start` ou `/help` — message de bienvenue
-- `/reset` — efface l'historique de conversation
-- N'importe quel message texte — le bot cherche dans sa base de connaissances arXiv et répond avec sources
+<!-- Add a real example exchange here, copied from Telegram. -->
 
-**Exemple :**
-> **Toi :** What are the main challenges of retrieval augmented generation?
-> **Bot :** [réponse sourcée citant les papiers arXiv pertinents avec titres et liens]
+## Limitations
 
+- Only arXiv **titles and abstracts** are indexed, not full papers.
+- The knowledge base is updated manually by running the ingestion script.
+- Conversation memory is kept in memory and is lost on redeployment.
+- The 0.35 relevance threshold was set empirically and has not been tuned on a labeled set.
+- No systematic evaluation of retrieval or answer quality yet.
 
+## Roadmap
 
+- Retrieval and answer-quality evaluation (e.g., hit rate, faithfulness) on a labeled question set
+- Threshold tuning based on that evaluation
+- Full-text parsing of paper PDFs for richer context
+- Scheduled ingestion (cron job) to keep the base up to date
+- Persistent memory with Redis
+- Unit tests (pytest) for `retrieval` and `generation`
 
-## 🔮 Améliorations possibles
+## License
 
-- Parsing du PDF complet des papiers (pas seulement l'abstract) pour un contexte plus riche
-- Ingestion automatique périodique (cron job) pour garder la base à jour
-- Migration de la mémoire de conversation vers Redis pour la persistance entre redéploiements
-- Ajout de boutons inline Telegram pour affiner la recherche (par catégorie arXiv, par date)
-- Tests unitaires (pytest) sur les modules `retrieval` et `generation`
-
-## 📄 Licence
-
-MIT — libre d'utilisation et d'adaptation.
+MIT
 
 ---
 
-Projet réalisé par Toumi Farah — Master Recherche en Intelligence Artificielle, ISITCOM, Tunisie.
+**Author:** Farah Toumi, Research Master's student in Artificial Intelligence, ISITCOM (University of Sousse), Tunisia
+[LinkedIn](https://www.linkedin.com/in/farah-toumi-ia) · toumi.farah@isitc.u-sousse.tn
